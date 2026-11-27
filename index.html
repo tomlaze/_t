@@ -65,12 +65,16 @@
   .lg { position: relative; width: var(--s); height: var(--s); border-radius: 50%; background: var(--c); flex: none;
     display: inline-flex; align-items: center; justify-content: center; overflow: hidden; color: #fff;
     font-weight: 700; font-size: calc(var(--s) * .34); }
+  .lgw { position: relative; display: inline-flex; flex: none; }
+  .ld { position: absolute; right: -2px; bottom: -2px; width: max(9px, calc(var(--s) * .34)); height: max(9px, calc(var(--s) * .34));
+    border-radius: 50%; border: 2px solid var(--panel); box-sizing: border-box; }
   .lg img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #debug { margin: 0 2px 6px; padding: 8px; font-size: .7rem; white-space: pre-wrap; word-break: break-all;
     max-height: 38vh; overflow: auto; border: 1px solid #c1121f; border-radius: 8px; background: var(--panel); color: var(--ink); }
   #lizenz { margin: 8px 2px 0; font-size: .68rem; color: var(--muted); text-align: center; }
   #lizenz a { color: inherit; }
   .fut-band { fill: var(--ink); opacity: .05; }
+  #warn { margin: 0 2px 6px; padding: 6px 10px; font-size: .75rem; border: 1px solid #f08a24; border-radius: 8px; background: var(--panel); color: var(--ink); }
   #status { font-size: .72rem; color: var(--muted); }
   #reload { font: inherit; font-size: .9rem; line-height: 1; padding: 3px 9px; border-radius: 999px;
     border: 1.5px solid var(--muted); background: transparent; color: var(--ink); cursor: pointer; }
@@ -111,6 +115,7 @@
   <span id="status"></span><button id="reload" type="button" title="Neu laden">↻</button>
 </div>
 <pre id="debug" hidden></pre>
+<div id="warn" hidden></div>
 <div id="wrap">
   <svg id="axis"></svg>
   <div id="scroll"><svg id="chart"></svg><div id="panel" hidden></div></div>
@@ -125,6 +130,7 @@ const AUFHOL_PUNKTE = 6;                  // Aufholjagd: Mannschaften bis zu so 
 const LIGA = "del", SAISON = 2026;
 const API_URL = `https://api.openligadb.de/getmatchdata/${LIGA}/${SAISON}/`;
 const LOGO_LOKAL = true;                  // true: erst lokale Datei (z.B. RBM.svg), dann Logo aus der API | false: nur API
+const LIVE_INTERVALL = 90;                // Sekunden zwischen Abrufen, solange ein Spiel läuft (bitte nicht zu klein wählen)
 const STARTTABELLE = null;                // optional feste Startreihenfolge, z.B. ["EBB","RBM",...]; null = alphabetisch
 
 const MEDAILLEN = {                       // Ringfarben je Spielausgang
@@ -150,6 +156,20 @@ const DATA = {
 
 /* API -> kompaktes Paket { teams, ergebnisse: { "TT.MM.JJJJ": [[Heim, Gast, ToreH, ToreG, "OT"|"SO"], ...] } }
    Endstand = letztes Ergebnis des Spiels (60 Min, Verlängerung oder Penaltys). Ungespielte Spiele: nur [Heim, Gast]. */
+/* Live-Stand eines angepfiffenen, noch nicht beendeten Spiels: [Tore Heim, Tore Gast, Minute letztes Tor, Text] */
+function liveScore(m) {
+  if (!(Date.parse(m.matchDateTimeUTC || "") <= Date.now())) return null;      // noch nicht angepfiffen
+  const goals = m.goals || [], res = m.matchResults || [];
+  let sh = 0, sa = 0, min = 0;
+  goals.forEach(g => { if (g.scoreTeam1 + g.scoreTeam2 >= sh + sa) { sh = g.scoreTeam1; sa = g.scoreTeam2; min = g.matchMinute || min; } });
+  const last = res.slice().sort((x, z) => z.resultOrderID - x.resultOrderID)[0];
+  if (last && last.pointsTeam1 + last.pointsTeam2 > sh + sa) { sh = last.pointsTeam1; sa = last.pointsTeam2; }
+  const drittel = res.filter(r => r.resultTypeKind === "HalfTime").length;
+  const txt = res.some(r => r.resultTypeKind === "After90Minutes") ? "nach 3. Drittel" :
+    min > drittel * 20 ? `letztes Tor ${min}. Min` : drittel ? `nach ${drittel}. Drittel` : "";
+  return [sh, sa, min, txt];
+}
+
 function apiToPack(json) {
   const teams = {}, ergebnisse = {};
   [...json].sort((x, z) => String(x.matchDateTimeUTC || x.matchDateTime).localeCompare(String(z.matchDateTimeUTC || z.matchDateTime)))
@@ -160,11 +180,16 @@ function apiToPack(json) {
       const [yy, mm, dd] = m.matchDateTime.slice(0, 10).split("-");
       const key = `${dd}.${mm}.${yy}`, entry = [h, a];
       const res = (m.matchResults || []).slice().sort((x, z) => z.resultOrderID - x.resultOrderID)[0];
-      if (m.matchIsFinished && res) {
+      const lange = Date.parse(m.matchDateTimeUTC || "") < Date.now() - 4 * 3600e3;   // Anpfiff länger als 4 Std her
+      const unentschieden = res && res.pointsTeam1 === res.pointsTeam2;   // z.B. Verlängerung noch nicht eingetragen
+      const endgueltig = res && ["After90Minutes", "AfterExtraTime", "AfterPenalties"].includes(res.resultTypeKind);   // Spielende steht fest, auch ohne Status
+      if (res && !unentschieden && (m.matchIsFinished || lange || endgueltig)) {
         entry.push(res.pointsTeam1, res.pointsTeam2);
         if (res.resultTypeKind === "AfterPenalties") entry.push("SO");
         else if (res.resultTypeKind === "AfterExtraTime") entry.push("OT");
-      } else entry.push(null, null, "", m.matchDateTimeUTC || "");   // offen: Anstoßzeit (UTC) an Position 5
+      } else entry.push(null, null, "", m.matchDateTimeUTC || "",     // offen: Anstoßzeit (UTC) an Position 5, Status an Position 6
+        `${m.matchIsFinished ? "als beendet markiert" : "nicht beendet"}, ${(m.matchResults || []).length} Ergebnis(se)${unentschieden ? ", Stand unentschieden" : ""}`,
+        liveScore(m));                                                     // Position 7: Live-Stand
       (ergebnisse[key] = ergebnisse[key] || []).push(entry);
     });
   return { teams, ergebnisse };
@@ -178,7 +203,7 @@ function setData(pack) {
   const keys = Object.keys(pack.ergebnisse), days = keys.map(k => pack.ergebnisse[k].map(m => m.slice()));
   const isPlayed = m => Number.isFinite(m[2]) && Number.isFinite(m[3]);
   DATA.offen = [];   // noch nicht gespielte Begegnungen (ohne Tore), chronologisch
-  days.forEach((day, i) => day.forEach(m => { if (!isPlayed(m)) DATA.offen.push({ datum: keys[i], h: m[0], a: m[1], utc: m[5] || "" }); }));
+  days.forEach((day, i) => day.forEach(m => { if (!isPlayed(m)) DATA.offen.push({ datum: keys[i], h: m[0], a: m[1], utc: m[5] || "", info: m[6] || "", live: m[7] || null }); }));
   const played = days.map(day => day.filter(isPlayed)), keep = played.map(d => d.length > 0);
   DATA.spieltage = played.filter((_, i) => keep[i]);
   DATA.datum = keys.filter((_, i) => keep[i]);
@@ -234,10 +259,10 @@ function buildModel(mode) {
     fut.forEach((col, j) => {                       // Ausblick-Spalten: Stand bleibt wie er ist
       const t = {};
       col.fixtures.forEach(fx => {
-        t[fx.h] = { future: true, oppId: fx.a, utc: fx.utc, datum: fx.datum };
-        t[fx.a] = { future: true, oppId: fx.h, utc: fx.utc, datum: fx.datum };
+        t[fx.h] = { future: true, oppId: fx.a, utc: fx.utc, datum: fx.datum, fx };
+        t[fx.a] = { future: true, oppId: fx.h, utc: fx.utc, datum: fx.datum, fx };
       });
-      tg.push(t); matches.push(col.fixtures.map(fx => [fx.h, fx.a, undefined, undefined, "", fx.utc]));
+      tg.push(t); matches.push(col.fixtures.map(fx => [fx.h, fx.a, undefined, undefined, "", fx.utc, fx]));
       if (j > 0) before.push(order);
     });
     return { before, cols: P + fut.length, finalCol: false, futureFrom: P, tg, matches,
@@ -261,7 +286,7 @@ function buildModel(mode) {
       if (games[id][n - 1]) t[id] = games[id][n - 1];
       else if (n === games[id].length + 1 && nextF[id]) {      // nächstes (noch offenes) Spiel dieser Mannschaft
         const f = nextF[id];
-        t[id] = { future: true, oppId: f.h === id ? f.a : f.h, utc: f.utc, datum: f.datum };
+        t[id] = { future: true, oppId: f.h === id ? f.a : f.h, utc: f.utc, datum: f.datum, fx: f };
       }
     });
     tg.push(t); matches.push([]);
@@ -288,6 +313,23 @@ function futureColumns() {
     c.fixtures.push(f);
   });
   return cols;
+}
+/* Live: läuft ein Spiel? (Daten höchstens 10 Min alt, Anpfiff erreicht, höchstens 4 Std her) */
+const LIVE_COL = { lead: "#2e9e5b", trail: "#c1121f", tie: "#f08a24" };
+function isRunning(f) {
+  if (!f || !f.live || !f.utc || !DATA.stand || Date.now() - DATA.stand > 10 * 60e3) return false;
+  const ko = Date.parse(f.utc), now = Date.now();
+  return ko <= now && now < ko + 4 * 3600e3;
+}
+function liveState(team) {
+  const f = (DATA.offen || []).find(f => (f.h === team || f.a === team) && isRunning(f));
+  if (!f) return null;
+  const own = f.h === team ? f.live[0] : f.live[1], opp = f.h === team ? f.live[1] : f.live[0];
+  return { f, own, opp, st: own > opp ? "lead" : own < opp ? "trail" : "tie" };
+}
+function liveDot(g, r, team) {                       // Punkt rechts unten im Kreis: grün führt, rot Rückstand, orange Gleichstand
+  const L = liveState(team);
+  if (L) el("circle", { cx: r * 0.72, cy: r * 0.72, r: Math.max(3, r * 0.3), fill: LIVE_COL[L.st], stroke: "var(--panel)", "stroke-width": 1.5 }, g);
 }
 const tagBerlin = d => d.toLocaleDateString("sv-SE", { timeZone: "Europe/Berlin" });
 const uhrBerlin = d => d.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" });
@@ -331,9 +373,11 @@ const logoSrcs = id => {
 function logoHTML(id, size) {
   const [s1, s2] = logoSrcs(id);
   const t = DATA.teams[id];
-  return `<span class="lg" style="--c:${t.farbe};--s:${size}px"><span>${id}</span>` +
+  const logo = `<span class="lg" style="--c:${t.farbe};--s:${size}px"><span>${id}</span>` +
     `<img src="${s1}" data-fb="${s2}" alt="" ` +
     `onload="this.previousElementSibling.remove();this.parentNode.style.background='var(--panel)'" onerror="var f=this.dataset.fb;if(f){this.dataset.fb='';this.src=f}else this.remove()"></span>`;
+  const L = liveState(id);
+  return L ? `<span class="lgw" style="--s:${size}px">${logo}<i class="ld" style="background:${LIVE_COL[L.st]}" title="live ${L.own}:${L.opp}"></i></span>` : logo;
 }
 
 function cmpTable(id, o, S, O, rk) {
@@ -424,7 +468,10 @@ function panelHTML(id, order) {
     if (fx.utc) {
       const d = new Date(fx.utc), tag = tagBerlin(d), heute = tagBerlin(new Date()) === tag, morgen = tagBerlin(new Date(Date.now() + 864e5)) === tag;
       wann = `${heute ? "Heute, " : morgen ? "Morgen, " : ""}${dt} · ${uhrBerlin(d)} Uhr · `;
-      if (heute) cdHTML = `<div class="cd" id="cd" data-utc="${fx.utc}"></div>`;
+      if (isRunning(fx)) {
+        const lv = fx.live, own = fx.h === id ? lv[0] : lv[1], opp = fx.h === id ? lv[1] : lv[0];
+        cdHTML = `<div class="cd" style="color:${LIVE_COL[own > opp ? "lead" : own < opp ? "trail" : "tie"]}">● LIVE ${own}:${opp}${lv[3] ? " · " + lv[3] : ""}</div>`;
+      } else if (heute) cdHTML = `<div class="cd" id="cd" data-utc="${fx.utc}"></div>`;
     }
     next = `<div class="fx">${logoHTML(id, 30)}<span>${id} vs ${o}</span>${logoHTML(o, 30)}` +
       `<small>${wann}${fx.h === id ? "Heim" : "Auswärts"}</small></div>` + cdHTML +
@@ -490,7 +537,8 @@ function buildChrome() {
   const items = [["gold", "Sieg"], ["silber", "Sieg n. V."], ["bronze", "Niederl. n. V."], ["niete", "Niederlage"]];
   document.getElementById("legend").innerHTML = items.map(([k, t]) =>
     `<span><i style="border-color:${MEDAILLEN[k]}"></i>${t}</span>`).join("") +
-    `<span><i style="border-style:dashed;border-color:var(--muted)"></i>noch offen</span>`;
+    `<span><i style="border-style:dashed;border-color:var(--muted)"></i>noch offen</span>` +
+    (DATA.startTabelle.some(t => liveState(t)) ? `<span>live: <b style="color:${LIVE_COL.lead}">●</b> führt <b style="color:${LIVE_COL.trail}">●</b> Rückstand <b style="color:${LIVE_COL.tie}">●</b> gleich</span>` : "");
   document.querySelectorAll("#mode button").forEach(b => {
     b.classList.toggle("on", b.dataset.m === mode);
     b.onclick = () => {
@@ -572,6 +620,7 @@ function renderLadder() {
         g.dataset.id = t; g.dataset.cx = cx; g.dataset.cy = cy;
         el("title", {}, g).textContent = `${DATA.teams[t].name}: ${pt} Pkt`;
         bubble(g, t, R, DATA.teams[t].farbe, 2, k === 0 && L.cur[t].gp < L.gMax ? "3 2" : null);
+        if (k === 0) liveDot(g, R, t);
         g.setAttribute("transform", `translate(${cx},${cy})`);
         g.addEventListener("click", ev => { ev.stopPropagation(); select(selected === t ? null : t); });
         teamEls.push(g); pos[k][t] = [cx, cy];
@@ -629,9 +678,9 @@ function render() {
   for (let c = 0; c < cols; c++) {
     offTeam[c] = {};
     if (c < nMatchCols) {
-      const items = M.matches[c].map(([h, a, gh, ga, ot, utc]) => {
+      const items = M.matches[c].map(([h, a, gh, ga, ot, utc, fx]) => {
         const rh = rank(c, h), ra = rank(c, a);
-        return { h, a, gh, ga, ot: ot || "", utc, future: gh === undefined, lo: Math.min(rh, ra), hi: Math.max(rh, ra) };
+        return { h, a, gh, ga, ot: ot || "", utc, fx, future: gh === undefined, lo: Math.min(rh, ra), hi: Math.max(rh, ra) };
       });
       const n = assignLanes(items);
       items.forEach(it => {
@@ -665,6 +714,7 @@ function render() {
     el("text", { x: 14, y: y(r), class: "rank-label", "font-size": rankFs }, ax).textContent = r + 1;
     const g = el("g", { transform: `translate(${AXIS_W - 6 - AR},${y(r)})` }, ax);
     bubble(g, id, AR, DATA.teams[id].farbe, 2);
+    liveDot(g, AR, id);
     const hit = el("rect", { x: 0, y: y(r) - ROW_H / 2, width: AXIS_W, height: ROW_H, fill: "transparent", style: "cursor:pointer" }, ax);
     hit.addEventListener("click", ev => { ev.stopPropagation(); select(teamMode || selected !== id ? id : null); });
     axRows[id] = hl;
@@ -738,7 +788,7 @@ function render() {
       g.dataset.dot = (isEnd || gm) ? "0" : "1";
       el("title", {}, g).textContent = DATA.teams[id].name;
       if (isEnd) bubble(g, id, R, "var(--muted)", Math.max(1.5, SW - 1));
-      else if (gm && gm.future) bubble(g, id, R, "var(--muted)", Math.max(1.5, SW - 1), "3 2", true);
+      else if (gm && gm.future) { bubble(g, id, R, "var(--muted)", Math.max(1.5, SW - 1), "3 2", true); if (isRunning(gm.fx)) liveDot(g, R, id); }
       else if (gm) bubble(g, id, R, ringOf(gm.pts), gm.pts === 0 ? Math.max(1.5, SW - 1) : SW);
       else {
         // kein Spiel in dieser Spalte: Kalender = kleiner Punkt, Spieltag = ausgegraut
@@ -786,7 +836,8 @@ function render() {
       const own = h === id ? gh : ga, opp = h === id ? ga : gh;
       const og = teamAt[p.c][h === id ? a : h];
       og.classList.add("opp"); setScale(og, 1.35); gTeams.appendChild(og);
-      const txt = p.it.future ? (p.it.utc ? uhrBerlin(new Date(p.it.utc)) : "–:–") : `${own}:${opp}${otTxt(ot)}`, w = 10 + txt.length * pillFs * 0.62;
+      const lv = p.it.future && isRunning(p.it.fx) ? p.it.fx.live : null;
+      const txt = lv ? `${h === id ? lv[0] : lv[1]}:${h === id ? lv[1] : lv[0]} live` : p.it.future ? (p.it.utc ? uhrBerlin(new Date(p.it.utc)) : "–:–") : `${own}:${opp}${otTxt(ot)}`, w = 10 + txt.length * pillFs * 0.62;
       p.text.textContent = txt;
       p.rect.setAttribute("x", p.cx - w / 2); p.rect.setAttribute("width", w);
       p.g.classList.add("sel");
@@ -800,7 +851,8 @@ function render() {
         const og = el("g", { transform: `translate(${cx + 1.8 * R + mR * 0.9},${cy})` }, gExtra);
         if (gm.future) bubble(og, gm.oppId, mR, "var(--muted)", 1.5, "3 2", true);
         else bubble(og, gm.oppId, mR, ringOf(pointsOf(gm.own, gm.opp, !!gm.ot)[1]), 1.5);
-        const txt = gm.future ? `${fmtDatum(gm.datum)}${gm.utc ? " " + uhrBerlin(new Date(gm.utc)) : ""}` : `${gm.own}:${gm.opp}${otTxt(gm.ot)}`, w = 10 + txt.length * pillFs * 0.62, py = cy + 1.8 * R + 1;
+        const lv = gm.future && isRunning(gm.fx) ? gm.fx.live : null;
+        const txt = lv ? `${gm.fx.h === id ? lv[0] : lv[1]}:${gm.fx.h === id ? lv[1] : lv[0]} live` : gm.future ? `${fmtDatum(gm.datum)}${gm.utc ? " " + uhrBerlin(new Date(gm.utc)) : ""}` : `${gm.own}:${gm.opp}${otTxt(gm.ot)}`, w = 10 + txt.length * pillFs * 0.62, py = cy + 1.8 * R + 1;
         el("rect", { x: cx - w / 2, y: py - pillH / 2, width: w, height: pillH, rx: pillH / 2, class: "res-bg" }, gExtra);
         el("text", { x: cx, y: py, class: "res-tx", "font-size": pillFs }, gExtra).textContent = txt;
       }
@@ -813,7 +865,7 @@ function render() {
 
 /* ============ Laden ============ */
 const CACHE_KEY = `tabellenverlauf-${LIGA}-${SAISON}`;
-let geladen = false, letzterAbruf = 0;
+let geladen = false, letzterAbruf = 0, laedt = false;
 const stand = (ts, extra) => document.getElementById("status").textContent =
   "Stand " + new Date(ts).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) + (extra || "");
 
@@ -826,6 +878,11 @@ function hashTeam() {
 function zeigen(pack, ts, extra) {
   const sc = document.getElementById("scroll"), first = !geladen, l = sc.scrollLeft;
   setData(pack);
+  DATA.stand = ts;                                   // Zeitpunkt der Daten (Live-Anzeige nur bei frischen Daten)
+  const alt = (DATA.offen || []).filter(f => f.utc && Date.parse(f.utc) < Date.now() - 4 * 3600e3), wn = document.getElementById("warn");
+  wn.hidden = !alt.length;
+  if (alt.length) wn.textContent = "⚠ Ohne Endstand in der API (Anpfiff über 4 Std her): " +
+    alt.map(f => `${f.h}–${f.a} (${f.datum}${f.info ? ", " + f.info : ""})`).join("; ");
   if (first) { const h = hashTeam(); if (h) { selected = h; mode = "team"; } }
   buildChrome(); render();
   sc.scrollLeft = first ? 1e6 : l;          // beim ersten Mal ans Ende (letzte Spieltage)
@@ -833,6 +890,8 @@ function zeigen(pack, ts, extra) {
 }
 
 async function laden() {
+  if (laedt) return;
+  laedt = true;
   const st = document.getElementById("status"), btn = document.getElementById("reload"), box = document.getElementById("debug");
   const info = [`URL: ${API_URL}`, `Seite: ${location.protocol}//${location.host || "(Datei)"} | online: ${navigator.onLine}`];
   let phase = "Abruf (fetch)";
@@ -861,13 +920,19 @@ async function laden() {
     box.hidden = false;
     box.textContent = `Fehler in Phase: ${phase}\n${e.name}: ${e.message}\n` + info.join("\n") +
       (e.stack ? "\n--\n" + e.stack.split("\n").slice(0, 4).join("\n") : "");
-  } finally { btn.disabled = false; }
+  } finally { btn.disabled = false; laedt = false; }
 }
 
 // Start: gespeicherte Daten sofort zeigen, danach frisch von der API laden
 try { const c = JSON.parse(localStorage.getItem(CACHE_KEY)); if (c && c.pack) zeigen(c.pack, c.ts, " (gespeichert)"); } catch (e) {}
 laden();
 document.getElementById("reload").onclick = laden;
+// Live: solange ein Spiel läuft (ab 5 Min vor Anpfiff bis 4 Std danach) regelmäßig neu laden
+setInterval(() => {
+  if (document.hidden || !geladen || laedt || Date.now() - letzterAbruf < LIVE_INTERVALL * 1000) return;
+  const now = Date.now();
+  if ((DATA.offen || []).some(f => f.utc && Date.parse(f.utc) - 5 * 60e3 <= now && now < Date.parse(f.utc) + 4 * 3600e3)) laden();
+}, 15000);
 window.addEventListener("hashchange", () => {
   if (!geladen) return;
   const h = hashTeam();
